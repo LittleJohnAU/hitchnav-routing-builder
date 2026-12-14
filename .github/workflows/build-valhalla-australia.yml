@@ -1,0 +1,293 @@
+name: Build Offline Valhalla Routing Pack (Australia)
+
+on:
+  schedule:
+    # Quarterly: 16:00 UTC on Jan 1, Apr 1, Jul 1, Oct 1 (02:00 AEST on the 2nd)
+    - cron: "0 16 1 1,4,7,10 *"
+  workflow_dispatch:
+    inputs:
+      region:
+        description: "Region to build ('australia' publishes to R2; 'tasmania' is a fast test artifact only)"
+        required: true
+        default: "australia"
+        type: choice
+        options:
+          - australia
+          - tasmania
+
+env:
+  VALHALLA_IMAGE: "ghcr.io/valhalla/valhalla:3.9.2"
+  TILE_FORMAT_VERSION: "1"
+  # Ensure this is <= versionCode in app/build.gradle.kts
+  MIN_APP_VERSION: "2"
+  PUBLIC_BASE_URL: "https://downloads.hitchnav.au/routing"
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Determine region & output names
+        id: cfg
+        run: |
+          REGION="${{ github.event.inputs.region || 'australia' }}"
+          echo "region=${REGION}" >> "$GITHUB_OUTPUT"
+          if [ "$REGION" = "tasmania" ]; then
+            echo "pbf_url=https://download.geofabrik.de/australia-oceania/australia/tasmania-latest.osm.pbf" >> "$GITHUB_OUTPUT"
+            echo "tar_name=tasmania_valhalla_test.tar" >> "$GITHUB_OUTPUT"
+          else
+            echo "pbf_url=https://download.geofabrik.de/australia-oceania/australia-latest.osm.pbf" >> "$GITHUB_OUTPUT"
+            echo "tar_name=australia_valhalla.tar" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+          echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Install osmium-tool & jq
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y osmium-tool jq
+
+      - name: Download Geofabrik OSM PBF & pre-filter to drivable roads
+        run: |
+          mkdir -p work/tiles work/out
+          curl -fSL "${{ steps.cfg.outputs.pbf_url }}" -o work/raw.osm.pbf
+          # Keep all drivable roads, ferries, and turn restrictions while preserving
+          # surface, tracktype, toll, ferry, maxspeed, maxheight, and bridge tags.
+          osmium tags-filter work/raw.osm.pbf \
+            w/highway=motorway,motorway_link,trunk,trunk_link,primary,primary_link,secondary,secondary_link,tertiary,tertiary_link,unclassified,residential,living_street,service,track,road \
+            w/route=ferry \
+            r/type=restriction \
+            -o work/filtered.osm.pbf
+          rm -f work/raw.osm.pbf
+          ls -lh work/filtered.osm.pbf
+
+      - name: Build Valhalla 3.9.2 config, routing tiles & indexed tar
+        run: |
+          docker run --rm \
+            -e TAR_NAME="${{ steps.cfg.outputs.tar_name }}" \
+            -v "$PWD/work:/data" \
+            "${VALHALLA_IMAGE}" bash -c '
+              set -euo pipefail
+              valhalla_build_config \
+                --mjolnir-tile-dir /data/tiles \
+                --mjolnir-tile-extract "/data/out/${TAR_NAME}" \
+                --mjolnir-concurrency "$(nproc)" \
+                --mjolnir-include-driveways true \
+                --mjolnir-include-driving true \
+                --mjolnir-include-bicycle false \
+                --mjolnir-include-pedestrian false \
+                --service-limits-allow-hard-exclusions true \
+                --service-limits-auto-max-distance 6000000 \
+                > /data/valhalla.json
+
+              valhalla_build_tiles -c /data/valhalla.json /data/filtered.osm.pbf
+              valhalla_build_extract -c /data/valhalla.json -v
+              rm -rf /data/tiles /data/filtered.osm.pbf
+              ls -lh "/data/out/${TAR_NAME}"
+            '
+
+      - name: Automated QA Smoke-Test Gate (blocks upload on failure)
+        run: |
+          jq 'del(.mjolnir.tile_dir)' work/valhalla.json > work/valhalla_extract_only.json
+          cat << 'EOF' > work/qa_smoke.py
+          #!/usr/bin/env python3
+          import json
+          import subprocess
+          import sys
+
+          CFG = "/data/valhalla_extract_only.json"
+          region = sys.argv[1]
+
+
+          def extract_trip_json(raw: str) -> dict:
+              decoder = json.JSONDecoder()
+              idx = raw.find('{"trip"')
+              if idx == -1:
+                  idx = raw.find("{")
+              while idx != -1:
+                  try:
+                      obj, _ = decoder.raw_decode(raw, idx)
+                      if isinstance(obj, dict) and "trip" in obj:
+                          return obj
+                  except json.JSONDecodeError:
+                      pass
+                  idx = raw.find("{", idx + 1)
+              raise ValueError("No Valhalla trip JSON found in output")
+
+
+          def run_route(label: str, payload: dict, min_km: float, require_no_toll: bool) -> None:
+              print(f"=== QA Route: {label} ===")
+              proc = subprocess.run(
+                  ["valhalla_run_route", "-c", CFG, "-j", json.dumps(payload)],
+                  capture_output=True,
+                  text=True,
+              )
+              if proc.returncode != 0:
+                  print(proc.stdout)
+                  print(proc.stderr, file=sys.stderr)
+                  sys.exit(f"FAIL: {label} exited with code {proc.returncode}")
+
+              try:
+                  data = extract_trip_json(proc.stdout)
+              except ValueError as err:
+                  print(proc.stdout)
+                  print(proc.stderr, file=sys.stderr)
+                  sys.exit(f"FAIL: {label} — {err}")
+
+              summary = data.get("trip", {}).get("summary", {})
+              km = float(summary.get("length", 0))
+              has_toll = bool(summary.get("has_toll", False))
+              print(f"Result: {km:.1f} km | has_toll={has_toll}")
+
+              if km < min_km:
+                  sys.exit(f"FAIL: {label} distance {km:.1f} km < expected min {min_km} km")
+              if require_no_toll and has_toll:
+                  sys.exit(f"FAIL: {label} hit a toll road despite use_tolls=0.0")
+
+
+          if region == "tasmania":
+              run_route(
+                  "Hobart -> Launceston (sealed)",
+                  {
+                      "locations": [
+                          {"lat": -42.8821, "lon": 147.3272},
+                          {"lat": -41.4332, "lon": 147.1441},
+                      ],
+                      "costing": "auto",
+                      "costing_options": {
+                          "auto": {
+                              "use_tolls": 0.0,
+                              "use_ferry": 0.0,
+                              "use_tracks": 0.0,
+                              "exclude_unpaved": True,
+                              "use_highways": 0.9,
+                              "maneuver_penalty": 20,
+                          }
+                      },
+                      "units": "kilometers",
+                  },
+                  min_km=150,
+                  require_no_toll=False,
+              )
+          else:
+              run_route(
+                  "Dalby -> Caliguel Lagoon",
+                  {
+                      "locations": [
+                          {"lat": -27.181, "lon": 151.262},
+                          {"lat": -26.968, "lon": 150.104},
+                      ],
+                      "costing": "auto",
+                      "costing_options": {
+                          "auto": {
+                              "use_tolls": 0.0,
+                              "use_ferry": 0.0,
+                              "use_tracks": 0.05,
+                              "exclude_unpaved": False,
+                              "use_highways": 0.9,
+                              "maneuver_penalty": 20,
+                          }
+                      },
+                      "units": "kilometers",
+                  },
+                  min_km=110,
+                  require_no_toll=False,
+              )
+              run_route(
+                  "Brisbane South -> North (toll-free)",
+                  {
+                      "locations": [
+                          {"lat": -27.559, "lon": 153.081},
+                          {"lat": -27.365, "lon": 153.059},
+                      ],
+                      "costing": "auto",
+                      "costing_options": {
+                          "auto": {
+                              "use_tolls": 0.0,
+                              "toll_booth_penalty": 1800,
+                              "use_ferry": 0.0,
+                              "use_tracks": 0.0,
+                              "exclude_unpaved": True,
+                              "use_highways": 0.9,
+                          }
+                      },
+                      "units": "kilometers",
+                  },
+                  min_km=15,
+                  require_no_toll=True,
+              )
+              run_route(
+                  "Sydney -> Perth (3500+ km interstate)",
+                  {
+                      "locations": [
+                          {"lat": -33.8688, "lon": 151.2093},
+                          {"lat": -31.9505, "lon": 115.8605},
+                      ],
+                      "costing": "auto",
+                      "costing_options": {
+                          "auto": {
+                              "use_tolls": 0.0,
+                              "use_ferry": 0.0,
+                              "use_tracks": 0.0,
+                              "exclude_unpaved": True,
+                              "use_highways": 0.9,
+                          }
+                      },
+                      "units": "kilometers",
+                  },
+                  min_km=3500,
+                  require_no_toll=True,
+              )
+
+          print("ALL QA SMOKE TESTS PASSED!")
+          EOF
+          docker run --rm -v "$PWD/work:/data" "${VALHALLA_IMAGE}" python3 /data/qa_smoke.py "${{ steps.cfg.outputs.region }}"
+
+      - name: Generate manifest.json & SHA-256
+        run: |
+          TAR_PATH="work/out/${{ steps.cfg.outputs.tar_name }}"
+          SHA256=$(sha256sum "$TAR_PATH" | awk '{print $1}')
+          SIZE_BYTES=$(stat -c%s "$TAR_PATH")
+          cat << EOF > work/out/manifest.json
+          {
+            "version": "${{ steps.cfg.outputs.version }}",
+            "builtAtIso": "${{ steps.cfg.outputs.built_at }}",
+            "tileFormatVersion": ${TILE_FORMAT_VERSION},
+            "minAppVersion": ${MIN_APP_VERSION},
+            "fileName": "${{ steps.cfg.outputs.tar_name }}",
+            "url": "${PUBLIC_BASE_URL}/${{ steps.cfg.outputs.tar_name }}",
+            "sizeBytes": ${SIZE_BYTES},
+            "sha256": "${SHA256}"
+          }
+          EOF
+          cat work/out/manifest.json
+
+      - name: Upload Tasmania test pack as workflow artifact (never overwrites production R2)
+        if: steps.cfg.outputs.region == 'tasmania'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tasmania-valhalla-test-pack
+          path: |
+            work/out/tasmania_valhalla_test.tar
+            work/out/manifest.json
+          retention-days: 7
+
+      - name: Upload Australia production pack to Cloudflare R2
+        if: steps.cfg.outputs.region == 'australia'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          aws s3 cp work/out/australia_valhalla.tar "s3://${R2_BUCKET}/routing/australia_valhalla.tar" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "application/x-tar"
+          aws s3 cp work/out/manifest.json "s3://${R2_BUCKET}/routing/manifest.json" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "application/json" \
+            --cache-control "public, max-age=300"
