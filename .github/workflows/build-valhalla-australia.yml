@@ -34,10 +34,12 @@ jobs:
           REGION="${{ github.event.inputs.region || 'australia' }}"
           echo "region=${REGION}" >> "$GITHUB_OUTPUT"
           if [ "$REGION" = "tasmania" ]; then
-            echo "pbf_url=https://download.geofabrik.de/australia-oceania/australia/tasmania-latest.osm.pbf" >> "$GITHUB_OUTPUT"
+            echo "pbf_path=australia-oceania/australia/tasmania-latest.osm.pbf" >> "$GITHUB_OUTPUT"
+            echo "osmfr_url=https://download.openstreetmap.fr/extracts/oceania/australia/tasmania.osm.pbf" >> "$GITHUB_OUTPUT"
             echo "tar_name=tasmania_valhalla_test.tar" >> "$GITHUB_OUTPUT"
           else
-            echo "pbf_url=https://download.geofabrik.de/australia-oceania/australia-latest.osm.pbf" >> "$GITHUB_OUTPUT"
+            echo "pbf_path=australia-oceania/australia-latest.osm.pbf" >> "$GITHUB_OUTPUT"
+            echo "osmfr_url=https://download.openstreetmap.fr/extracts/oceania/australia.osm.pbf" >> "$GITHUB_OUTPUT"
             echo "tar_name=australia_valhalla.tar" >> "$GITHUB_OUTPUT"
           fi
           echo "version=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
@@ -48,10 +50,36 @@ jobs:
           sudo apt-get update -y
           sudo apt-get install -y osmium-tool jq
 
-      - name: Download Geofabrik OSM PBF & pre-filter to drivable roads
+      - name: Download OSM PBF (with retries & mirrors) & pre-filter to drivable roads
         run: |
           mkdir -p work/tiles work/out
-          curl -fSL "${{ steps.cfg.outputs.pbf_url }}" -o work/raw.osm.pbf
+          URLS=(
+            "https://download.geofabrik.de/${{ steps.cfg.outputs.pbf_path }}"
+            "https://ftp5.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de/${{ steps.cfg.outputs.pbf_path }}"
+            "${{ steps.cfg.outputs.osmfr_url }}"
+          )
+          DOWNLOADED=false
+          for url in "${URLS[@]}"; do
+            echo "Trying ${url} ..."
+            if curl -4 -fSL \
+              --connect-timeout 20 \
+              --retry 4 \
+              --retry-all-errors \
+              --retry-delay 10 \
+              -A "HitchNav-RoutingBuilder/1.0 (+https://hitchnav.au)" \
+              "${url}" -o work/raw.osm.pbf; then
+              DOWNLOADED=true
+              echo "Downloaded from ${url}"
+              break
+            fi
+            echo "Mirror failed: ${url}, trying next..."
+            rm -f work/raw.osm.pbf
+          done
+          if [ "$DOWNLOADED" != "true" ]; then
+            echo "FAIL: Could not download OSM PBF from any mirror"
+            exit 1
+          fi
+
           # Keep all drivable roads, ferries, and turn restrictions while preserving
           # surface, tracktype, toll, ferry, maxspeed, maxheight, and bridge tags.
           osmium tags-filter work/raw.osm.pbf \
