@@ -89,52 +89,87 @@ jobs:
 
       - name: Automated QA Smoke-Test Gate (blocks upload on failure)
         run: |
-          jq 'del(.mjolnir.tile_dir)' work/valhalla.json > work/valhalla_extract_only.json
+          jq '.mjolnir.tile_dir = ""' work/valhalla.json > work/valhalla_extract_only.json
           cat << 'EOF' > work/qa_smoke.py
           #!/usr/bin/env python3
           import json
           import subprocess
           import sys
+          import time
+          import urllib.error
+          import urllib.request
 
           CFG = "/data/valhalla_extract_only.json"
           region = sys.argv[1]
 
 
-          def extract_trip_json(raw: str) -> dict:
-              decoder = json.JSONDecoder()
-              idx = raw.find('{"trip"')
-              if idx == -1:
-                  idx = raw.find("{")
-              while idx != -1:
+          class LocalValhallaRunner:
+              def __init__(self, cfg_path: str):
+                  self.cfg_path = cfg_path
+                  self.actor = None
+                  self.proc = None
+
+              def __enter__(self):
                   try:
-                      obj, _ = decoder.raw_decode(raw, idx)
-                      if isinstance(obj, dict) and "trip" in obj:
-                          return obj
-                  except json.JSONDecodeError:
-                      pass
-                  idx = raw.find("{", idx + 1)
-              raise ValueError("No Valhalla trip JSON found in output")
+                      from valhalla import Actor
+
+                      try:
+                          self.actor = Actor(self.cfg_path)
+                      except TypeError:
+                          with open(self.cfg_path, "r", encoding="utf-8") as f:
+                              self.actor = Actor(json.load(f))
+                      print("Using Valhalla Python Actor")
+                      return self
+                  except Exception as exc:
+                      print(f"Python Actor unavailable ({exc}); starting valhalla_service...")
+                      self.proc = subprocess.Popen(
+                          ["valhalla_service", self.cfg_path, "1"],
+                          stdout=subprocess.DEVNULL,
+                          stderr=subprocess.PIPE,
+                          text=True,
+                      )
+                      for _ in range(30):
+                          if self.proc.poll() is not None:
+                              err = self.proc.stderr.read() if self.proc.stderr else ""
+                              sys.exit(f"FAIL: valhalla_service exited early:\n{err}")
+                          try:
+                              with urllib.request.urlopen("http://127.0.0.1:8002/status", timeout=2) as r:
+                                  if r.status == 200:
+                                      print("Using local valhalla_service on port 8002")
+                                      return self
+                          except Exception:
+                              time.sleep(0.5)
+                      sys.exit("FAIL: Timed out waiting for valhalla_service")
+
+              def route(self, payload: dict) -> dict:
+                  if self.actor is not None:
+                      res = self.actor.route(payload)
+                      return json.loads(res) if isinstance(res, str) else res
+                  req = urllib.request.Request(
+                      "http://127.0.0.1:8002/route",
+                      data=json.dumps(payload).encode("utf-8"),
+                      headers={"Content-Type": "application/json"},
+                      method="POST",
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=60) as resp:
+                          return json.loads(resp.read().decode("utf-8"))
+                  except urllib.error.HTTPError as err:
+                      body = err.read().decode("utf-8", errors="replace")
+                      sys.exit(f"FAIL: HTTP {err.code} from valhalla_service: {body}")
+
+              def __exit__(self, exc_type, exc, tb):
+                  if self.proc is not None:
+                      self.proc.terminate()
+                      try:
+                          self.proc.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          self.proc.kill()
 
 
-          def run_route(label: str, payload: dict, min_km: float, require_no_toll: bool) -> None:
+          def run_route(runner: LocalValhallaRunner, label: str, payload: dict, min_km: float, require_no_toll: bool) -> None:
               print(f"=== QA Route: {label} ===")
-              proc = subprocess.run(
-                  ["valhalla_run_route", "-c", CFG, "-j", json.dumps(payload)],
-                  capture_output=True,
-                  text=True,
-              )
-              if proc.returncode != 0:
-                  print(proc.stdout)
-                  print(proc.stderr, file=sys.stderr)
-                  sys.exit(f"FAIL: {label} exited with code {proc.returncode}")
-
-              try:
-                  data = extract_trip_json(proc.stdout)
-              except ValueError as err:
-                  print(proc.stdout)
-                  print(proc.stderr, file=sys.stderr)
-                  sys.exit(f"FAIL: {label} — {err}")
-
+              data = runner.route(payload)
               summary = data.get("trip", {}).get("summary", {})
               km = float(summary.get("length", 0))
               has_toll = bool(summary.get("has_toll", False))
@@ -146,99 +181,104 @@ jobs:
                   sys.exit(f"FAIL: {label} hit a toll road despite use_tolls=0.0")
 
 
-          if region == "tasmania":
-              run_route(
-                  "Hobart -> Launceston (sealed)",
-                  {
-                      "locations": [
-                          {"lat": -42.8821, "lon": 147.3272},
-                          {"lat": -41.4332, "lon": 147.1441},
-                      ],
-                      "costing": "auto",
-                      "costing_options": {
-                          "auto": {
-                              "use_tolls": 0.0,
-                              "use_ferry": 0.0,
-                              "use_tracks": 0.0,
-                              "exclude_unpaved": True,
-                              "use_highways": 0.9,
-                              "maneuver_penalty": 20,
-                          }
+          with LocalValhallaRunner(CFG) as runner:
+              if region == "tasmania":
+                  run_route(
+                      runner,
+                      "Hobart -> Launceston (sealed)",
+                      {
+                          "locations": [
+                              {"lat": -42.8821, "lon": 147.3272},
+                              {"lat": -41.4332, "lon": 147.1441},
+                          ],
+                          "costing": "auto",
+                          "costing_options": {
+                              "auto": {
+                                  "use_tolls": 0.0,
+                                  "use_ferry": 0.0,
+                                  "use_tracks": 0.0,
+                                  "exclude_unpaved": True,
+                                  "use_highways": 0.9,
+                                  "maneuver_penalty": 20,
+                              }
+                          },
+                          "units": "kilometers",
                       },
-                      "units": "kilometers",
-                  },
-                  min_km=150,
-                  require_no_toll=False,
-              )
-          else:
-              run_route(
-                  "Dalby -> Caliguel Lagoon",
-                  {
-                      "locations": [
-                          {"lat": -27.181, "lon": 151.262},
-                          {"lat": -26.968, "lon": 150.104},
-                      ],
-                      "costing": "auto",
-                      "costing_options": {
-                          "auto": {
-                              "use_tolls": 0.0,
-                              "use_ferry": 0.0,
-                              "use_tracks": 0.05,
-                              "exclude_unpaved": False,
-                              "use_highways": 0.9,
-                              "maneuver_penalty": 20,
-                          }
+                      min_km=150,
+                      require_no_toll=False,
+                  )
+              else:
+                  run_route(
+                      runner,
+                      "Dalby -> Caliguel Lagoon",
+                      {
+                          "locations": [
+                              {"lat": -27.181, "lon": 151.262},
+                              {"lat": -26.968, "lon": 150.104},
+                          ],
+                          "costing": "auto",
+                          "costing_options": {
+                              "auto": {
+                                  "use_tolls": 0.0,
+                                  "use_ferry": 0.0,
+                                  "use_tracks": 0.05,
+                                  "exclude_unpaved": False,
+                                  "use_highways": 0.9,
+                                  "maneuver_penalty": 20,
+                              }
+                          },
+                          "units": "kilometers",
                       },
-                      "units": "kilometers",
-                  },
-                  min_km=110,
-                  require_no_toll=False,
-              )
-              run_route(
-                  "Brisbane South -> North (toll-free)",
-                  {
-                      "locations": [
-                          {"lat": -27.559, "lon": 153.081},
-                          {"lat": -27.365, "lon": 153.059},
-                      ],
-                      "costing": "auto",
-                      "costing_options": {
-                          "auto": {
-                              "use_tolls": 0.0,
-                              "toll_booth_penalty": 1800,
-                              "use_ferry": 0.0,
-                              "use_tracks": 0.0,
-                              "exclude_unpaved": True,
-                              "use_highways": 0.9,
-                          }
+                      min_km=110,
+                      require_no_toll=False,
+                  )
+                  run_route(
+                      runner,
+                      "Brisbane South -> North (toll-free)",
+                      {
+                          "locations": [
+                              {"lat": -27.559, "lon": 153.081},
+                              {"lat": -27.365, "lon": 153.059},
+                          ],
+                          "costing": "auto",
+                          "costing_options": {
+                              "auto": {
+                                  "use_tolls": 0.0,
+                                  "toll_booth_penalty": 1800,
+                                  "use_ferry": 0.0,
+                                  "use_tracks": 0.0,
+                                  "exclude_unpaved": True,
+                                  "use_highways": 0.9,
+                              }
+                          },
+                          "units": "kilometers",
                       },
-                      "units": "kilometers",
-                  },
-                  min_km=15,
-                  require_no_toll=True,
-              )
-              run_route(
-                  "Sydney -> Perth (3500+ km interstate)",
-                  {
-                      "locations": [
-                          {"lat": -33.8688, "lon": 151.2093},
-                          {"lat": -31.9505, "lon": 115.8605},
-                      ],
-                      "costing": "auto",
-                      "costing_options": {
-                          "auto": {
-                              "use_tolls": 0.0,
-                              "use_ferry": 0.0,
-                              "use_tracks": 0.0,
-                              "exclude_unpaved": True,
-                              "use_highways": 0.9,
-                          }
+                      min_km=15,
+                      require_no_toll=True,
+                  )
+                  run_route(
+                      runner,
+                      "Sydney -> Perth (3500+ km interstate)",
+                      {
+                          "locations": [
+                              {"lat": -33.8688, "lon": 151.2093},
+                              {"lat": -31.9505, "lon": 115.8605},
+                          ],
+                          "costing": "auto",
+                          "costing_options": {
+                              "auto": {
+                                  "use_tolls": 0.0,
+                                  "use_ferry": 0.0,
+                                  "use_tracks": 0.0,
+                                  "exclude_unpaved": True,
+                                  "use_highways": 0.9,
+                              }
+                          },
+                          "units": "kilometers",
                       },
-                      "units": "kilometers",
-                  },
-                  min_km=3500,
-                  require_no_toll=True,
-              )
+                      min_km=3500,
+                      require_no_toll=True,
+                  )
 
           print("ALL QA SMOKE TESTS PASSED!")
           EOF
