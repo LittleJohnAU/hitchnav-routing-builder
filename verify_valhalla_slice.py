@@ -154,11 +154,12 @@ def verify_slice_dir(out_dir: Path, region: str = "australia") -> list[str]:
     if extra_gz:
         errors.append(f"UNINDEXED .gph.gz files found ({len(extra_gz)}): {extra_gz[:5]}")
 
-    # 4. Verify each state archive & full L0/L1 ancestor closure
+    # 4. Verify each state archive & ancestor closure against tiles built in tile_index.json.gz
     states = manifest.get("states", {})
     if not states:
         errors.append("manifest_v2.json has empty states map")
     state_members: dict[str, set[str]] = {}
+    sparse_ancestors_skipped = 0
     for sid, info in states.items():
         tar_path = out_dir / info["fileName"]
         ok = _check_archive(tar_path, int(info["compressedBytes"]), str(info["sha256"]), f"state:{sid}", errors)
@@ -172,8 +173,15 @@ def verify_slice_dir(out_dir: Path, region: str = "australia") -> list[str]:
             level, tid = rel_path_to_tile(member)
             for anc_lvl in range(level - 1, -1, -1):
                 anc_path = tile_id_to_rel_path(anc_lvl, parent_tile_id(level, tid, anc_lvl))
+                if anc_path not in indexed_tiles:
+                    sparse_ancestors_skipped += 1
+                    continue
                 if anc_path not in members:
                     errors.append(f"MISSING ANCESTOR state:{sid}: {member} requires L{anc_lvl} {anc_path}")
+    if sparse_ancestors_skipped:
+        print(
+            f"INFO: Skipped {sparse_ancestors_skipped} sparse ancestor reference(s) not present in tile_index.json.gz."
+        )
 
     # 5. Cross-border overlap check (australia builds only)
     if region == "australia":
