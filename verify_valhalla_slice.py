@@ -32,7 +32,8 @@ BORDER_CHECKS: list[tuple[str, float, float, str, str]] = [
     ("Goondiwindi", -28.55, 150.31, "qld", "nsw_act"),
     ("Albury/Wodonga", -36.08, 146.91, "nsw_act", "vic"),
     ("Broken Hill", -31.96, 141.46, "nsw_act", "sa"),
-    ("Mildura", -34.18, 142.16, "vic", "sa"),
+    ("Mildura", -34.18, 142.16, "vic", "nsw_act"),
+    ("Serviceton/Wolseley", -36.374, 140.985, "sa", "vic"),
 ]
 
 REQUIRED_TOP_KEYS = (
