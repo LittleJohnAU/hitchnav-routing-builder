@@ -14,6 +14,11 @@ on:
         options:
           - australia
           - tasmania
+      publish_legacy_tar:
+        description: "Also publish legacy australia_valhalla.tar + manifest.json for Beta 7 devices"
+        required: false
+        default: true
+        type: boolean
 
 env:
   VALHALLA_IMAGE: "ghcr.io/valhalla/valhalla:3.9.2"
@@ -28,6 +33,9 @@ jobs:
     timeout-minutes: 120
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Determine region & output names
         id: cfg
         run: |
@@ -43,7 +51,13 @@ jobs:
             echo "tar_name=australia_valhalla.tar" >> "$GITHUB_OUTPUT"
           fi
           echo "version=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+          echo "build_id=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
           echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          if [ -f "scripts/github-routing-builder/slice_valhalla_packs.py" ]; then
+            echo "script_dir=scripts/github-routing-builder" >> "$GITHUB_OUTPUT"
+          else
+            echo "script_dir=." >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install osmium-tool & jq
         run: |
@@ -80,14 +94,23 @@ jobs:
             exit 1
           fi
 
-          # Keep all drivable roads, ferries, and turn restrictions while preserving
+          # Stage 1: Keep all drivable roads, ferries, and turn restrictions while preserving
           # surface, tracktype, toll, ferry, maxspeed, maxheight, and bridge tags.
           osmium tags-filter work/raw.osm.pbf \
             w/highway=motorway,motorway_link,trunk,trunk_link,primary,primary_link,secondary,secondary_link,tertiary,tertiary_link,unclassified,residential,living_street,service,track,road \
             w/route=ferry \
             r/type=restriction \
+            -o work/stage1.osm.pbf
+
+          # Stage 2: Drop parking aisles, driveways, alleys, emergency access, private ways,
+          # and rough 4WD-only tracks (grade4/grade5). Preserves untagged highway=service
+          # (caravan parks, rest areas, roadhouses, dump points) and graded/untagged highway=track.
+          osmium tags-filter --invert-match work/stage1.osm.pbf \
+            w/service=parking_aisle,driveway,alley,emergency_access \
+            w/access=private \
+            w/tracktype=grade4,grade5 \
             -o work/filtered.osm.pbf
-          rm -f work/raw.osm.pbf
+          rm -f work/raw.osm.pbf work/stage1.osm.pbf
           ls -lh work/filtered.osm.pbf
 
       - name: Build Valhalla 3.9.2 config, routing tiles & indexed tar
@@ -101,17 +124,19 @@ jobs:
                 --mjolnir-tile-dir /data/tiles \
                 --mjolnir-tile-extract "/data/out/${TAR_NAME}" \
                 --mjolnir-concurrency "$(nproc)" \
-                --mjolnir-include-driveways true \
+                --mjolnir-include-driveways false \
                 --mjolnir-include-driving true \
                 --mjolnir-include-bicycle false \
                 --mjolnir-include-pedestrian false \
+                --mjolnir-include-platforms false \
+                --mjolnir-include-construction false \
                 --service-limits-allow-hard-exclusions true \
                 --service-limits-auto-max-distance 6000000 \
                 > /data/valhalla.json
 
               valhalla_build_tiles -c /data/valhalla.json /data/filtered.osm.pbf
               valhalla_build_extract -c /data/valhalla.json -v
-              rm -rf /data/tiles /data/filtered.osm.pbf
+              rm -f /data/filtered.osm.pbf
               ls -lh "/data/out/${TAR_NAME}"
             '
 
@@ -312,7 +337,24 @@ jobs:
           EOF
           docker run --rm -v "$PWD/work:/data" "${VALHALLA_IMAGE}" python3 /data/qa_smoke.py "${{ steps.cfg.outputs.region }}"
 
-      - name: Generate manifest.json & SHA-256
+      - name: Slice modular v2 packs (Spine, 7 States, Corridor .gph.gz tiles)
+        run: |
+          python3 "${{ steps.cfg.outputs.script_dir }}/slice_valhalla_packs.py" \
+            --tiles-dir work/tiles \
+            --out-dir work/out/v2 \
+            --build-id "${{ steps.cfg.outputs.build_id }}" \
+            --built-at-utc "${{ steps.cfg.outputs.built_at }}" \
+            --public-base-url "${PUBLIC_BASE_URL}" \
+            --tile-format-version "${TILE_FORMAT_VERSION}" \
+            --min-app-version "${MIN_APP_VERSION}"
+
+      - name: Verify v2 slice integrity (blocks upload on failure)
+        run: |
+          python3 "${{ steps.cfg.outputs.script_dir }}/verify_valhalla_slice.py" \
+            --out-dir work/out/v2 \
+            --region "${{ steps.cfg.outputs.region }}"
+
+      - name: Generate legacy manifest.json & SHA-256
         run: |
           TAR_PATH="work/out/${{ steps.cfg.outputs.tar_name }}"
           SHA256=$(sha256sum "$TAR_PATH" | awk '{print $1}')
@@ -339,9 +381,13 @@ jobs:
           path: |
             work/out/tasmania_valhalla_test.tar
             work/out/manifest.json
+            work/out/v2/manifest_v2.json
+            work/out/v2/spine.tar.gz
+            work/out/v2/states/*.tar.gz
+            work/out/v2/tiles/
           retention-days: 7
 
-      - name: Upload Australia production pack to Cloudflare R2
+      - name: Upload Australia production packs to Cloudflare R2
         if: steps.cfg.outputs.region == 'australia'
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -351,11 +397,43 @@ jobs:
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          BUILD_ID: ${{ steps.cfg.outputs.build_id }}
+          PUBLISH_LEGACY: ${{ github.event.inputs.publish_legacy_tar != 'false' && 'true' || 'false' }}
         run: |
-          aws s3 cp work/out/australia_valhalla.tar "s3://${R2_BUCKET}/routing/australia_valhalla.tar" \
+          # 1. Versioned corridor .gph.gz tiles + tile_index.json.gz (immutable, NO Content-Encoding header
+          #    so CDN/OkHttp never auto-decompresses and breaks Android SHA-256 verification).
+          aws s3 sync "work/out/v2/tiles/${BUILD_ID}/" "s3://${R2_BUCKET}/routing/tiles/${BUILD_ID}/" \
             --endpoint-url "${R2_ENDPOINT}" \
-            --content-type "application/x-tar"
-          aws s3 cp work/out/manifest.json "s3://${R2_BUCKET}/routing/manifest.json" \
+            --content-type "application/gzip" \
+            --cache-control "public, max-age=31536000, immutable"
+
+          # 2. Spine, State packs, and Full Australia archive
+          aws s3 cp work/out/v2/spine.tar.gz "s3://${R2_BUCKET}/routing/spine.tar.gz" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "application/gzip" \
+            --cache-control "public, max-age=86400"
+          aws s3 sync work/out/v2/states/ "s3://${R2_BUCKET}/routing/states/" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "application/gzip" \
+            --cache-control "public, max-age=86400"
+          aws s3 cp work/out/v2/australia_full.tar.gz "s3://${R2_BUCKET}/routing/australia_full.tar.gz" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "application/gzip" \
+            --cache-control "public, max-age=86400"
+
+          # 3. Legacy Beta 7 single-tar pack (kept enabled by default during transition)
+          if [ "${PUBLISH_LEGACY}" = "true" ]; then
+            aws s3 cp work/out/australia_valhalla.tar "s3://${R2_BUCKET}/routing/australia_valhalla.tar" \
+              --endpoint-url "${R2_ENDPOINT}" \
+              --content-type "application/x-tar"
+            aws s3 cp work/out/manifest.json "s3://${R2_BUCKET}/routing/manifest.json" \
+              --endpoint-url "${R2_ENDPOINT}" \
+              --content-type "application/json" \
+              --cache-control "public, max-age=300"
+          fi
+
+          # 4. Upload manifest_v2.json LAST so clients never see a half-uploaded release
+          aws s3 cp work/out/v2/manifest_v2.json "s3://${R2_BUCKET}/routing/manifest_v2.json" \
             --endpoint-url "${R2_ENDPOINT}" \
             --content-type "application/json" \
-            --cache-control "public, max-age=300"
+            --cache-control "public, max-age=300, no-cache"
